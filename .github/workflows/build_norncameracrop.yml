@@ -94,4 +94,21 @@ jobs:
           magic, cpu, sub, typ, ncmds, size, flags, reserved = struct.unpack_from('<8I', b, 0)
           if magic != 0xfeedfacf or cpu != 0x0100000c or typ != 6:
               raise SystemExit('Output is not a valid thin arm64 Mach-O MH_DYLIB')
-          print(f'Verified arm64 i
+          print(f'Verified arm64 iOS Mach-O dylib ({len(b)} bytes).')
+          PY
+
+          SHA="$(sha256sum NoRNCameraCrop.dylib | awk '{print $1}')"
+          echo "$SHA" > NoRNCameraCrop.dylib.sha256
+          echo "================================================================"
+          echo "SHA-256 (copy dong nay dan vao crop_sha256): $SHA"
+          echo "================================================================"
+          ls -lh NoRNCameraCrop.dylib
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NoRNCameraCrop-dylib
+          path: |
+            NoRNCameraCrop.dylib
+            NoRNCameraCrop.dylib.sha256
+          retention-days: 7
