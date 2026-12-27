@@ -5,26 +5,93 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15
-    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Compile NoRNCameraCrop.dylib
-        run: |
-          xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
-            -miphoneos-version-min=14.0 \
-            -install_name @rpath/NoRNCameraCrop.dylib \
-            -framework Foundation -framework UIKit -framework AVFoundation -framework CoreGraphics \
-            NoRNCameraCrop.m -o NoRNCameraCrop.dylib
-          ls -lh NoRNCameraCrop.dylib
-          file NoRNCameraCrop.dylib
-          otool -L NoRNCameraCrop.dylib
-
-      - name: Upload dylib artifact
-        uses: actions/upload-artifact@v4
+      - name: Cache Linux ldid tool
+        continue-on-error: true
+        uses: actions/cache@v4
         with:
-          name: NoRNCameraCrop-dylib
-          path: NoRNCameraCrop.dylib
-          retention-days: 7
+          path: ~/.local/bin/ldid
+          key: ldid-procursus-linux-${{ runner.arch }}-v1
+
+      - name: Cache iOS Linux toolchain and SDK
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pns-ios-cross-v1
+          key: pns-ios-cross-v1-${{ runner.os }}-${{ runner.arch }}-sdk16.5
+
+      - name: Setup iOS cross compiler & ldid on Linux
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq curl xz-utils libtinfo6 libncurses6 zlib1g libxml2
+
+          mkdir -p "$HOME/.local/bin"
+          if [[ ! -x "$HOME/.local/bin/ldid" ]]; then
+            curl -fsSL "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64" \
+              -o "$HOME/.local/bin/ldid"
+            chmod +x "$HOME/.local/bin/ldid"
+          fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+          ROOT="$HOME/.cache/pns-ios-cross-v1"
+          TOOLCHAIN="$ROOT/toolchain/linux/iphone"
+          SDK="$ROOT/sdks/iPhoneOS16.5.sdk"
+          mkdir -p "$ROOT/toolchain" "$ROOT/sdks"
+          TEMP="$(mktemp -d "$RUNNER_TEMP/ios-cross.XXXXXX")"
+          trap 'rm -rf "$TEMP"' EXIT
+
+          if [[ ! -x "$TOOLCHAIN/bin/clang" ]]; then
+            curl --fail --silent --show-error --location --retry 3 --connect-timeout 15 --max-time 300 \
+              'https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz' \
+              -o "$TEMP/toolchain.tar.xz"
+            tar -xJf "$TEMP/toolchain.tar.xz" -C "$ROOT/toolchain"
+          fi
+
+          if [[ ! -f "$SDK/System/Library/Frameworks/UIKit.framework/Headers/UIKit.h" ]]; then
+            curl --fail --silent --show-error --location --retry 3 --connect-timeout 15 --max-time 300 \
+              'https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz' \
+              -o "$TEMP/sdk.tar.xz"
+            tar -xJf "$TEMP/sdk.tar.xz" -C "$ROOT/sdks"
+          fi
+
+          if [[ -x "$TOOLCHAIN/bin/ld" ]]; then
+            LINKER="$TOOLCHAIN/bin/ld"
+          elif [[ -x "$TOOLCHAIN/bin/ld64" ]]; then
+            LINKER="$TOOLCHAIN/bin/ld64"
+          else
+            LINKER="$TOOLCHAIN/bin/ld64.lld"
+          fi
+
+          echo "IOS_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
+          echo "IOS_LINKER=$LINKER" >> "$GITHUB_ENV"
+          echo "IPHONEOS_SDK=$SDK" >> "$GITHUB_ENV"
+
+      - name: Compile NoRNCameraCrop.dylib
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$IOS_TOOLCHAIN/bin/clang" \
+            -target arm64-apple-ios14.0 -isysroot "$IPHONEOS_SDK" \
+            -B "$IOS_TOOLCHAIN/bin" "-fuse-ld=$IOS_LINKER" \
+            -dynamiclib -fobjc-arc -fblocks -miphoneos-version-min=14.0 \
+            -framework Foundation -framework UIKit -framework AVFoundation -framework CoreGraphics \
+            -lobjc -Wl,-undefined,error \
+            -install_name '@rpath/NoRNCameraCrop.dylib' \
+            NoRNCameraCrop.m -o NoRNCameraCrop.dylib
+
+          ldid -S NoRNCameraCrop.dylib
+
+          python3 - <<'PY'
+          import pathlib, struct
+          b = pathlib.Path('NoRNCameraCrop.dylib').read_bytes()
+          magic, cpu, sub, typ, ncmds, size, flags, reserved = struct.unpack_from('<8I', b, 0)
+          if magic != 0xfeedfacf or cpu != 0x0100000c or typ != 6:
+              raise SystemExit('Output is not a valid thin arm64 Mach-O MH_DYLIB')
+          print(f'Verified arm64 i
