@@ -6,21 +6,93 @@
 #import <stdlib.h>
 #import <math.h>
 
+// Trạng thái hook RNCamera / RNImageUtils / Preview
 static BOOL g_hookedCropCls = NO;
 static BOOL g_hookedCropInst = NO;
 static BOOL g_hookedForceUpCls = NO;
+static BOOL g_hookedWriteImgCls = NO;
 static BOOL g_hookedTakePic = NO;
 static BOOL g_hookedTakePicOrient = NO;
 static BOOL g_hookedPreview = NO;
 
+// Trạng thái hook MaxCamFrameRenderer (trong C.dylib / FakeCam)
+static BOOL g_hookedMaxCamNatMatch = NO;
+static BOOL g_hookedMaxCamComposed = NO;
+static BOOL g_hookedMaxCamRenderUI = NO;
+static BOOL g_hookedMaxCamRenderJPEG = NO;
+
 static UIImage *(*orig_cropImageToRect_cls)(id, SEL, UIImage *, CGRect) = NULL;
 static UIImage *(*orig_cropImageToRect_inst)(id, SEL, UIImage *, CGRect) = NULL;
 static UIImage *(*orig_forceUpOrientation_cls)(id, SEL, UIImage *) = NULL;
+static NSString *(*orig_writeImageToPath_cls)(id, SEL, NSData *, NSString *) = NULL;
 static void (*orig_takePicture)(id, SEL, NSDictionary *, id, id) = NULL;
 static void (*orig_takePictureOrient)(id, SEL, NSDictionary *, id, id) = NULL;
 static CGRect (*orig_metadataRect)(id, SEL, CGRect) = NULL;
 
-// Chuẩn hóa ảnh về hướng Up (pixel thật khớp chiều hiển thị) khi ghi lại file JPEG
+static CGSize (*orig_naturalSourceSizeForPosition)(id, SEL, NSInteger) = NULL;
+static CGSize (*orig_naturalSourceSizeMatching)(id, SEL, NSInteger, CGSize) = NULL;
+static id (*orig_composedUprightCIImage)(id, SEL, CGSize, NSInteger) = NULL;
+static UIImage *(*orig_renderUIImageWithSize)(id, SEL, CGSize, NSInteger) = NULL;
+static NSData *(*orig_renderJPEGDataWithSize)(id, SEL, CGSize, double, NSInteger) = NULL;
+
+// ============================================================================
+// PHẦN 1: Giữ đúng kích thước / tỷ lệ ảnh gốc ngay tại nguồn xuất ảnh C.dylib
+// ============================================================================
+
+static CGSize computeMatchedSourceSize(id renderer, CGSize requestedSize, NSInteger position) {
+    if (!renderer || !orig_naturalSourceSizeForPosition) {
+        return requestedSize;
+    }
+    CGSize nat = orig_naturalSourceSizeForPosition(renderer, @selector(naturalSourceSizeForPosition:), position);
+    if (nat.width < 16.0 || nat.height < 16.0 || !isfinite(nat.width) || !isfinite(nat.height)) {
+        return requestedSize;
+    }
+    CGFloat reqLong = fmax(requestedSize.width, requestedSize.height);
+    CGFloat natLong = fmax(nat.width, nat.height);
+    if (reqLong < 16.0 || !isfinite(reqLong)) {
+        reqLong = natLong;
+    }
+    // Giữ nguyên tỷ lệ gốc (ngang ra ngang, dọc ra dọc) và không phóng lớn vượt độ phân giải ảnh gốc
+    CGFloat targetLong = (natLong >= 640.0) ? fmin(reqLong, natLong) : reqLong;
+    CGFloat scale = targetLong / natLong;
+    NSInteger outW = (NSInteger)llround(nat.width * scale);
+    NSInteger outH = (NSInteger)llround(nat.height * scale);
+    if (outW < 16) outW = 16;
+    if (outH < 16) outH = 16;
+    outW = (outW + 1) & ~1;
+    outH = (outH + 1) & ~1;
+    return CGSizeMake((CGFloat)outW, (CGFloat)outH);
+}
+
+static CGSize hook_naturalSourceSizeMatching(id self, SEL _cmd, NSInteger position, CGSize targetAspect) {
+    if (orig_naturalSourceSizeForPosition) {
+        CGSize nat = orig_naturalSourceSizeForPosition(self, @selector(naturalSourceSizeForPosition:), position);
+        if (nat.width >= 16.0 && nat.height >= 16.0 && isfinite(nat.width) && isfinite(nat.height)) {
+            return nat;
+        }
+    }
+    return orig_naturalSourceSizeMatching ? orig_naturalSourceSizeMatching(self, _cmd, position, targetAspect) : targetAspect;
+}
+
+static id hook_composedUprightCIImage(id self, SEL _cmd, CGSize size, NSInteger position) {
+    CGSize matched = computeMatchedSourceSize(self, size, position);
+    return orig_composedUprightCIImage ? orig_composedUprightCIImage(self, _cmd, matched, position) : nil;
+}
+
+static UIImage *hook_renderUIImageWithSize(id self, SEL _cmd, CGSize size, NSInteger position) {
+    CGSize matched = computeMatchedSourceSize(self, size, position);
+    return orig_renderUIImageWithSize ? orig_renderUIImageWithSize(self, _cmd, matched, position) : nil;
+}
+
+static NSData *hook_renderJPEGDataWithSize(id self, SEL _cmd, CGSize size, double quality, NSInteger position) {
+    CGSize matched = computeMatchedSourceSize(self, size, position);
+    return orig_renderJPEGDataWithSize ? orig_renderJPEGDataWithSize(self, _cmd, matched, quality, position) : nil;
+}
+
+// ============================================================================
+// PHẦN 2: Lớp dự phòng cắt viền đen đối xứng + chặn cắt khung RNCamera
+// ============================================================================
+
 static UIImage *normalizeImageUp(UIImage *img) {
     if (!img || img.imageOrientation == UIImageOrientationUp) {
         return img;
@@ -39,7 +111,6 @@ static UIImage *normalizeImageUp(UIImage *img) {
     }];
 }
 
-// Phát hiện và cắt bỏ 2 dải đen letterbox/pillarbox đối xứng do FakeCam (chế độ Fit) đệm vào
 static UIImage *stripBakedBlackBars(UIImage *image, BOOL *didTrimOut) {
     if (didTrimOut) {
         *didTrimOut = NO;
@@ -55,7 +126,6 @@ static UIImage *stripBakedBlackBars(UIImage *image, BOOL *didTrimOut) {
         return image;
     }
 
-    // Thu nhỏ về tối đa 320px để quét cực nhanh (< 3ms) và tiết kiệm RAM
     size_t maxDim = 320;
     size_t tw = fullW;
     size_t th = fullH;
@@ -96,12 +166,10 @@ static UIImage *stripBakedBlackBars(UIImage *image, BOOL *didTrimOut) {
 
     const uint8_t blackThresh = 16;
 
-    // 1. Quét dải đen Trên & Dưới (trên tọa độ raw CGImage)
     size_t sx0 = (size_t)(tw * 0.05);
     size_t sx1 = (size_t)(tw * 0.95);
     if (sx1 <= sx0) { sx0 = 0; sx1 = tw; }
-    size_t rowSampleCount = sx1 - sx0;
-    size_t rowMaxOutliers = rowSampleCount / 100; // cho phép tối đa 1% nhiễu nén JPEG
+    size_t rowMaxOutliers = (sx1 - sx0) / 100;
 
     size_t topBars = 0;
     for (size_t y = 0; y < th; y++) {
@@ -110,15 +178,10 @@ static UIImage *stripBakedBlackBars(UIImage *image, BOOL *didTrimOut) {
         for (size_t x = sx0; x < sx1; x++) {
             const uint8_t *px = rowPtr + (x * 4);
             if (px[0] > blackThresh || px[1] > blackThresh || px[2] > blackThresh) {
-                outliers++;
-                if (outliers > rowMaxOutliers) break;
+                if (++outliers > rowMaxOutliers) break;
             }
         }
-        if (outliers <= rowMaxOutliers) {
-            topBars++;
-        } else {
-            break;
-        }
+        if (outliers <= rowMaxOutliers) topBars++; else break;
     }
 
     size_t botBars = 0;
@@ -129,23 +192,16 @@ static UIImage *stripBakedBlackBars(UIImage *image, BOOL *didTrimOut) {
         for (size_t x = sx0; x < sx1; x++) {
             const uint8_t *px = rowPtr + (x * 4);
             if (px[0] > blackThresh || px[1] > blackThresh || px[2] > blackThresh) {
-                outliers++;
-                if (outliers > rowMaxOutliers) break;
+                if (++outliers > rowMaxOutliers) break;
             }
         }
-        if (outliers <= rowMaxOutliers) {
-            botBars++;
-        } else {
-            break;
-        }
+        if (outliers <= rowMaxOutliers) botBars++; else break;
     }
 
-    // 2. Quét dải đen Trái & Phải (xử lý cả trường hợp raw CGImage bị xoay 90 độ theo EXIF Orientation)
     size_t sy0 = (size_t)(th * 0.05);
     size_t sy1 = (size_t)(th * 0.95);
     if (sy1 <= sy0) { sy0 = 0; sy1 = th; }
-    size_t colSampleCount = sy1 - sy0;
-    size_t colMaxOutliers = colSampleCount / 100;
+    size_t colMaxOutliers = (sy1 - sy0) / 100;
 
     size_t leftBars = 0;
     for (size_t x = 0; x < tw; x++) {
@@ -153,15 +209,10 @@ static UIImage *stripBakedBlackBars(UIImage *image, BOOL *didTrimOut) {
         for (size_t y = sy0; y < sy1; y++) {
             const uint8_t *px = buf + ((y * tw + x) * 4);
             if (px[0] > blackThresh || px[1] > blackThresh || px[2] > blackThresh) {
-                outliers++;
-                if (outliers > colMaxOutliers) break;
+                if (++outliers > colMaxOutliers) break;
             }
         }
-        if (outliers <= colMaxOutliers) {
-            leftBars++;
-        } else {
-            break;
-        }
+        if (outliers <= colMaxOutliers) leftBars++; else break;
     }
 
     size_t rightBars = 0;
@@ -171,15 +222,10 @@ static UIImage *stripBakedBlackBars(UIImage *image, BOOL *didTrimOut) {
         for (size_t y = sy0; y < sy1; y++) {
             const uint8_t *px = buf + ((y * tw + x) * 4);
             if (px[0] > blackThresh || px[1] > blackThresh || px[2] > blackThresh) {
-                outliers++;
-                if (outliers > colMaxOutliers) break;
+                if (++outliers > colMaxOutliers) break;
             }
         }
-        if (outliers <= colMaxOutliers) {
-            rightBars++;
-        } else {
-            break;
-        }
+        if (outliers <= colMaxOutliers) rightBars++; else break;
     }
 
     free(buf);
@@ -200,7 +246,7 @@ static UIImage *stripBakedBlackBars(UIImage *image, BOOL *didTrimOut) {
         return image;
     }
 
-    const size_t pad = 1; // Lùi vào 1px thumbnail để không sót viền tối do nén JPEG
+    const size_t pad = 1;
     CGRect cropRect = CGRectZero;
     if (tbValid) {
         size_t yStart = (topBars + pad < th) ? (topBars + pad) : topBars;
@@ -235,11 +281,7 @@ static UIImage *stripBakedBlackBars(UIImage *image, BOOL *didTrimOut) {
     CGImageRelease(croppedCG);
 
     if (trimmed) {
-        if (didTrimOut) {
-            *didTrimOut = YES;
-        }
-        NSLog(@"[NoRNCameraCrop] Stripped letterbox bars: %.0fx%.0f -> %.0fx%.0f",
-              image.size.width, image.size.height, trimmed.size.width, trimmed.size.height);
+        if (didTrimOut) *didTrimOut = YES;
         return trimmed;
     }
     return image;
@@ -258,7 +300,6 @@ static NSDictionary *sanitizeTakePictureOptions(NSDictionary *options) {
     return mutableOpts;
 }
 
-// Lớp bảo vệ cuối: nếu RNCamera bỏ qua cropImage:toRect:, kiểm tra và cắt dải đen ngay trên file trước khi trả về JS Xiaomi
 static id wrapResolveBlock(id resolve) {
     if (!resolve) {
         return nil;
@@ -297,7 +338,6 @@ static id wrapResolveBlock(id resolve) {
                                     exif[@"PixelYDimension"] = @(newH);
                                     mut[@"exif"] = exif;
                                 }
-                                NSLog(@"[NoRNCameraCrop] Trimmed file before JS resolve -> %ldx%ld", (long)newW, (long)newH);
                                 finalResult = mut;
                             }
                         }
@@ -329,6 +369,25 @@ static UIImage *hook_forceUpOrientation_cls(id self, SEL _cmd, UIImage *image) {
     return stripBakedBlackBars(upright, NULL);
 }
 
+static NSString *hook_writeImageToPath_cls(id self, SEL _cmd, NSData *imageData, NSString *path) {
+    NSData *dataToWrite = imageData;
+    @autoreleasepool {
+        if ([imageData isKindOfClass:[NSData class]] && imageData.length > 0) {
+            UIImage *img = [UIImage imageWithData:imageData];
+            BOOL didTrim = NO;
+            UIImage *trimmed = stripBakedBlackBars(img, &didTrim);
+            if (didTrim && trimmed) {
+                UIImage *upright = normalizeImageUp(trimmed);
+                NSData *reencoded = UIImageJPEGRepresentation(upright, 0.92);
+                if (reencoded.length > 0) {
+                    dataToWrite = reencoded;
+                }
+            }
+        }
+    }
+    return orig_writeImageToPath_cls ? orig_writeImageToPath_cls(self, _cmd, dataToWrite, path) : nil;
+}
+
 static void hook_takePicture(id self, SEL _cmd, NSDictionary *options, id resolve, id reject) {
     NSDictionary *safeOpts = sanitizeTakePictureOptions(options);
     id safeResolve = wrapResolveBlock(resolve);
@@ -358,6 +417,50 @@ static CGRect hook_metadataRect(AVCaptureVideoPreviewLayer *self, SEL _cmd, CGRe
 }
 
 static void installNoRNCameraCropHooks(void) {
+    // 1. Hook MaxCamFrameRenderer trong C.dylib (xuất ảnh tĩnh đúng tỷ lệ gốc, bỏ viền đen)
+    Class maxCamRenderer = objc_getClass("MaxCamFrameRenderer");
+    if (maxCamRenderer) {
+        if (!orig_naturalSourceSizeForPosition) {
+            Method mNat = class_getInstanceMethod(maxCamRenderer, @selector(naturalSourceSizeForPosition:));
+            if (mNat) {
+                orig_naturalSourceSizeForPosition = (CGSize (*)(id, SEL, NSInteger))method_getImplementation(mNat);
+            }
+        }
+        if (!g_hookedMaxCamNatMatch) {
+            Method mNatMatch = class_getInstanceMethod(maxCamRenderer, @selector(naturalSourceSizeForPosition:matchingTargetAspect:));
+            if (mNatMatch) {
+                orig_naturalSourceSizeMatching = (CGSize (*)(id, SEL, NSInteger, CGSize))method_getImplementation(mNatMatch);
+                method_setImplementation(mNatMatch, (IMP)hook_naturalSourceSizeMatching);
+                g_hookedMaxCamNatMatch = YES;
+            }
+        }
+        if (!g_hookedMaxCamComposed) {
+            Method mComp = class_getInstanceMethod(maxCamRenderer, @selector(composedUprightCIImageWithSize:forPosition:));
+            if (mComp) {
+                orig_composedUprightCIImage = (id (*)(id, SEL, CGSize, NSInteger))method_getImplementation(mComp);
+                method_setImplementation(mComp, (IMP)hook_composedUprightCIImage);
+                g_hookedMaxCamComposed = YES;
+            }
+        }
+        if (!g_hookedMaxCamRenderUI) {
+            Method mRenderUI = class_getInstanceMethod(maxCamRenderer, @selector(renderUIImageWithSize:forPosition:));
+            if (mRenderUI) {
+                orig_renderUIImageWithSize = (UIImage *(*)(id, SEL, CGSize, NSInteger))method_getImplementation(mRenderUI);
+                method_setImplementation(mRenderUI, (IMP)hook_renderUIImageWithSize);
+                g_hookedMaxCamRenderUI = YES;
+            }
+        }
+        if (!g_hookedMaxCamRenderJPEG) {
+            Method mRenderJPEG = class_getInstanceMethod(maxCamRenderer, @selector(renderJPEGDataWithSize:quality:forPosition:));
+            if (mRenderJPEG) {
+                orig_renderJPEGDataWithSize = (NSData *(*)(id, SEL, CGSize, double, NSInteger))method_getImplementation(mRenderJPEG);
+                method_setImplementation(mRenderJPEG, (IMP)hook_renderJPEGDataWithSize);
+                g_hookedMaxCamRenderJPEG = YES;
+            }
+        }
+    }
+
+    // 2. Hook AVCaptureVideoPreviewLayer
     if (!g_hookedPreview) {
         Method mPreview = class_getInstanceMethod([AVCaptureVideoPreviewLayer class],
                                                   @selector(metadataOutputRectOfInterestForRect:));
@@ -368,6 +471,7 @@ static void installNoRNCameraCropHooks(void) {
         }
     }
 
+    // 3. Hook RNImageUtils
     Class rnImageUtils = objc_getClass("RNImageUtils");
     if (rnImageUtils) {
         if (!g_hookedCropCls) {
@@ -394,8 +498,17 @@ static void installNoRNCameraCropHooks(void) {
                 g_hookedForceUpCls = YES;
             }
         }
+        if (!g_hookedWriteImgCls) {
+            Method mWrite = class_getClassMethod(rnImageUtils, @selector(writeImage:toPath:));
+            if (mWrite) {
+                orig_writeImageToPath_cls = (NSString *(*)(id, SEL, NSData *, NSString *))method_getImplementation(mWrite);
+                method_setImplementation(mWrite, (IMP)hook_writeImageToPath_cls);
+                g_hookedWriteImgCls = YES;
+            }
+        }
     }
 
+    // 4. Hook RNCamera
     Class rnCamera = objc_getClass("RNCamera");
     if (rnCamera) {
         if (!g_hookedTakePic) {
@@ -433,6 +546,11 @@ static void initNoRNCameraCrop(void) {
     }];
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        installNoRNCameraCropHooks();
+    });
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         installNoRNCameraCropHooks();
     });
